@@ -255,6 +255,10 @@
 
   <div class="controls">
     <button class="c-filter-btn" id="btnOnlyC" onclick="toggleOnlyC()">🎯 إظهار صيادلة الـ C فقط للتفعيل</button>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <button type="button" id="btnNearestPharmacies" onclick="sortPharmaciesByNearest()" style="background:#0d9488;color:#fff;border:none;padding:9px 8px;border-radius:10px;font-weight:800;font-size:13px;font-family:inherit;cursor:pointer;">📍 الأقرب إليّ</button>
+      <button type="button" id="btnDailyRoute" onclick="openDailyRouteOnMaps()" style="background:#0284c7;color:#fff;border:none;padding:9px 8px;border-radius:10px;font-weight:800;font-size:13px;font-family:inherit;cursor:pointer;">🗺️ رسم خط السير</button>
+    </div>
     <input type="text" id="searchBox" class="input" placeholder="ابحث باسم الصيدلية أو العنوان أو المنطقة..." oninput="renderList()">
     <div class="filter-row">
       <select id="regionFilter" class="select" onchange="renderList()"></select>
@@ -506,6 +510,7 @@ function renderList() {
     return `<div class="p-card ${p.is_active ? 'active' : ''} ${isDirty ? 'dirty' : ''}">
       <div class="p-head"><div class="p-name-wrap"><div class="p-name">${escHtml(p.pharmacy_name)}</div><button class="edit-name-btn" onclick="editPharmName(${idx})">✏️ تعديل الاسم</button></div><div class="p-reg">${escHtml(p.region_name)}</div></div>
       ${p.address ? `<div class="p-addr">${escHtml(p.address)}</div>` : ''}
+      ${(p.gps_lat && p.gps_lng) ? `<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px;"><a href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(p.gps_lat + ',' + p.gps_lng)}" target="_blank" style="background:#e0f2fe;color:#0369a1;padding:3px 9px;border-radius:99px;text-decoration:none;font-weight:800;">🗺️ توجيه للصيدلية</a>${(p._distance !== undefined && p._distance < 9999999) ? `<span style="color:#0d9488;font-weight:800;">📍 ${p._distance >= 1000 ? (p._distance / 1000).toFixed(1) + ' كم' : p._distance + ' م'}</span>` : ''}</div>` : ''}
       ${p.group_name ? `<div class="grp-tag">🔗 مجموعة: ${escHtml(p.group_name)}</div>` : ''}
       <div class="visit-order-row" style="grid-template-columns:1fr;">
         <button class="visit-btn ${p.visited ? 'visited' : ''}" style="font-size:14.5px;padding:11px;" onclick="openOrderModal(${idx})">${p.visited ? `✔ تمت الزيارة (${escHtml(p.visit_timestamp || '')}) — فتح لطلبية أو تعديل` : `📍 تسجيل زيارة / إنشاء طلبية`}</button>
@@ -532,8 +537,20 @@ function modifyPharm(idx, changes, captureGps) {
   const entry = state.pendingMap[String(p.id)] || { id: p.id, pharmacy_name: p.pharmacy_name, is_active: p.is_active, tier: p.tier, notes: p.notes, visited: Boolean(p.visited), visit_timestamp: p.visit_timestamp || "", gps_lat: "", gps_lng: "" };
   entry.pharmacy_name = p.pharmacy_name; entry.is_active = p.is_active; entry.tier = p.tier; entry.notes = p.notes; entry.visited = Boolean(p.visited); entry.visit_timestamp = p.visit_timestamp || "";
   state.pendingMap[String(p.id)] = entry; saveLocalCache(); renderList();
-  if (captureGps && state.repConfig.require_gps && navigator.geolocation) {
-    navigator.geolocation.getCurrentPosition(pos => { entry.gps_lat = pos.coords.latitude.toFixed(6); entry.gps_lng = pos.coords.longitude.toFixed(6); state.pendingMap[String(p.id)] = entry; saveLocalCache(); }, () => {}, { enableHighAccuracy: true, timeout: 6000 });
+  if (captureGps && navigator.geolocation) {
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        const lat = pos.coords.latitude.toFixed(6);
+        const lng = pos.coords.longitude.toFixed(6);
+        entry.gps_lat = lat;
+        entry.gps_lng = lng;
+        if (!p.gps_lat || !p.gps_lng) { p.gps_lat = lat; p.gps_lng = lng; }
+        state.pendingMap[String(p.id)] = entry;
+        saveLocalCache();
+      },
+      () => {},
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 120000 }
+    );
   }
 }
 
@@ -837,6 +854,71 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   });
 }
+
+function getSilentLocation() {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) return resolve({ lat: '', lng: '' });
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve({ lat: pos.coords.latitude.toFixed(6), lng: pos.coords.longitude.toFixed(6) }),
+      () => resolve({ lat: '', lng: '' }),
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 120000 }
+    );
+  });
+}
+
+function calcDistanceMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000, toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1), dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+async function sortPharmaciesByNearest() {
+  const btn = document.getElementById('btnNearestPharmacies');
+  if (btn) btn.textContent = '⏳ جاري التحديد...';
+  const loc = await getSilentLocation();
+  if (btn) btn.textContent = '📍 الأقرب إليّ';
+  if (!loc.lat || !loc.lng) {
+    showToast('يرجى تفعيل الموقع (GPS) على الهاتف لعرض الصيدليات الأقرب');
+    return;
+  }
+  (state.pharmacies || []).forEach(p => {
+    if (p.gps_lat && p.gps_lng) {
+      p._distance = calcDistanceMeters(Number(loc.lat), Number(loc.lng), Number(p.gps_lat), Number(p.gps_lng));
+    } else {
+      p._distance = 9999999;
+    }
+  });
+  state.pharmacies.sort((a, b) => (a._distance || 9999999) - (b._distance || 9999999));
+  renderList();
+  showToast('تم ترتيب الصيدليات حسب الأقرب لموقعك');
+}
+
+async function openDailyRouteOnMaps() {
+  const btn = document.getElementById('btnDailyRoute');
+  if (btn) btn.textContent = '⏳ تجهيز المسار...';
+  const loc = await getSilentLocation();
+  if (btn) btn.textContent = '🗺️ رسم خط السير';
+
+  const rf = document.getElementById("regionFilter")?.value || "all";
+  const stops = (state.pharmacies || []).filter(p => {
+    if (!p.gps_lat || !p.gps_lng) return false;
+    if (rf !== "all" && (p.region_name || "غير محدد") !== rf) return false;
+    return isRegionAllowedToday(p.region_name || "غير محدد");
+  }).slice(0, 9);
+
+  if (stops.length === 0) {
+    showToast('لا توجد صيدليات بإحداثيات محفوظة بعد — تُحفظ تلقائياً مع أول زيارة');
+    return;
+  }
+  const origin = (loc.lat && loc.lng) ? `${loc.lat},${loc.lng}` : `${stops[0].gps_lat},${stops[0].gps_lng}`;
+  const destination = `${stops[stops.length - 1].gps_lat},${stops[stops.length - 1].gps_lng}`;
+  const waypoints = stops.slice(0, -1).map(p => `${p.gps_lat},${p.gps_lng}`).join('|');
+  let mapsUrl = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(destination)}&travelmode=driving`;
+  if (waypoints) mapsUrl += `&waypoints=${encodeURIComponent(waypoints)}`;
+  window.open(mapsUrl, '_blank');
+}
+
 </script>
 </body>
 </html>
